@@ -1,4 +1,4 @@
-const CACHE = 'turnos-v19';
+const CACHE = 'turnos-v21';
 const ASSETS = [
   './',
   './index.html',
@@ -77,4 +77,10 @@ self.addEventListener('fetch', e => {
       return caches.match(e.request).then(cached => cached || caches.match('./index.html'));
     })
   );
+});
+
+// Al tocar un aviso, abrir la app
+self.addEventListener('notificationclick', e => {
+  e.notification.close();
+  e.waitUntil(self.clients.matchAll({ type: 'window' }).then(list => list.length ? list[0].focus() : self.clients.openWindow('./')));
 });
