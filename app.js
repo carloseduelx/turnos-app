@@ -33,9 +33,9 @@ const PIN_LOCK_MINUTES = 5;
 const PIN_SESSION_MINUTES = 60 * 12; // re-pedir PIN tras 12h de inactividad
 
 // Versión de la app (sirve para comprobar que ambos móviles están actualizados)
-const APP_VERSION = 'v17';
+const APP_VERSION = 'v19';
 
-// Clave secreta para proteger la base de datos (debe coincidir con las reglas de Firebase)
+// Nombre de la carpeta de datos. NO es un secreto: la protección es la cuenta (Firebase Authentication)
 const DB_SECRET = '69bb413f8347c76ad8613fb53f8778a7df477b726fca2f11';
 // Helper: antepone la rama segura a cualquier ruta
 function dbPath(path) {
@@ -75,6 +75,8 @@ let initialDataLoaded = false; // true solo cuando la carga inicial desde Fireba
 let isOfflineMode = false;     // true cuando mostramos la copia local por falta de conexión
 let appShown = false;          // true cuando ya se ha mostrado la app
 let offlineFallbackTimer = null;
+let authUnsubscribe = null;
+let hadSession = false;        // true si en esta apertura ya se había entrado con la cuenta
 let chartInstances = {};
 
 // ==========================================================================
@@ -171,6 +173,75 @@ function tryConnectFirebase() {
     try { firebaseStorage = firebase.getStorage(firebaseApp); } catch(e) { console.warn('Storage not available', e); }
     firebaseConnected = true;
     
+    // Nadie accede a los datos sin entrar antes con la cuenta
+    if (authUnsubscribe) authUnsubscribe();
+    authUnsubscribe = firebase.onAuthStateChanged(firebase.getAuth(firebaseApp), user => {
+      if (user) {
+        hadSession = true;
+        document.getElementById('loginScreen').style.display = 'none';
+        loadInitialData();
+      } else if (hadSession) {
+        location.reload(); // la sesión se ha cerrado: vuelve a la pantalla de entrada
+      } else {
+        showLoginScreen();
+      }
+    });
+  } catch (err) {
+    console.error('Firebase connect error', err);
+    toast('Error conectando a Firebase: ' + err.message, 'error');
+  }
+}
+
+function showLoginScreen(message) {
+  if (offlineFallbackTimer) { clearTimeout(offlineFallbackTimer); offlineFallbackTimer = null; }
+  ['setupScreen', 'pinScreen', 'header', 'userTabs', 'main', 'navBottom'].forEach(id => {
+    document.getElementById(id).style.display = 'none';
+  });
+  document.getElementById('loginScreen').style.display = 'flex';
+  document.getElementById('loginError').textContent = message || '';
+}
+
+async function doLogin(e) {
+  e.preventDefault();
+  const btn = document.getElementById('loginBtn');
+  const errEl = document.getElementById('loginError');
+  const pass = document.getElementById('loginPassword');
+  errEl.textContent = '';
+  btn.disabled = true;
+  btn.textContent = 'Entrando...';
+  try {
+    const auth = firebase.getAuth(firebaseApp);
+    const already = !!auth.currentUser;
+    await firebase.signInWithEmailAndPassword(auth, document.getElementById('loginEmail').value.trim(), pass.value);
+    pass.value = '';
+    if (already) location.reload();
+  } catch (err) {
+    const code = err && err.code;
+    errEl.textContent =
+      code === 'auth/network-request-failed' ? 'Sin conexión. Conéctate a internet para entrar.' :
+      code === 'auth/too-many-requests' ? 'Demasiados intentos. Espera unos minutos.' :
+      code === 'auth/operation-not-allowed' || code === 'auth/configuration-not-found' ? 'Falta activar "Correo electrónico/contraseña" en Firebase.' :
+      ['auth/invalid-credential', 'auth/invalid-login-credentials', 'auth/wrong-password', 'auth/user-not-found', 'auth/invalid-email'].includes(code) ? 'Correo o contraseña incorrectos.' :
+      'No se ha podido entrar (' + (code || 'error') + ')';
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Entrar';
+  }
+}
+
+async function logoutAccount() {
+  if (!confirm('¿Cerrar sesión en este móvil?\n\nSe borrará la copia guardada aquí. Los datos siguen en la nube.')) return;
+  [STORAGE_KEY_LOCAL, 'turnos-events-backup', STORAGE_KEY_PIN_SESSION].forEach(k => localStorage.removeItem(k));
+  unsubscribeAll();
+  try { await firebase.signOut(firebase.getAuth(firebaseApp)); } catch (e) { toast('No se ha podido cerrar la sesión', 'error'); }
+}
+
+function unsubscribeAll() {
+  unsubscribers.forEach(u => u());
+  unsubscribers = [];
+}
+
+function loadInitialData() {
     // Migración: si hay datos en las rutas antiguas (sin clave) y nada en la nueva, copiarlos
     migrateOldDataIfNeeded().then(() => {
     // Fetch initial appConfig BEFORE showing app, so we know if PIN is needed
@@ -195,7 +266,6 @@ function tryConnectFirebase() {
         normalizeDays(state.users[uid]);
       }
       initialDataLoaded = true; // ya es seguro escribir
-      restoreUnconfirmedDeletions();
       isOfflineMode = false;
       if (offlineFallbackTimer) { clearTimeout(offlineFallbackTimer); offlineFallbackTimer = null; }
       showOfflineBanner(false);
@@ -206,6 +276,10 @@ function tryConnectFirebase() {
       updateSyncDot(true);
     }).catch(err => {
       console.error('Initial fetch error', err);
+      if (/permission.denied/i.test(String((err && (err.code || '')) + ' ' + (err && err.message)))) {
+        showLoginScreen('Esta cuenta no tiene permiso para ver los datos. Revisa las reglas de Firebase.');
+        return;
+      }
       // NO marcamos initialDataLoaded: así ninguna escritura podrá borrar datos remotos
       if (offlineFallbackTimer) { clearTimeout(offlineFallbackTimer); offlineFallbackTimer = null; }
       const localData = localStorage.getItem(STORAGE_KEY_LOCAL);
@@ -219,10 +293,6 @@ function tryConnectFirebase() {
       }
     });
     });
-  } catch (err) {
-    console.error('Firebase connect error', err);
-    toast('Error conectando a Firebase: ' + err.message, 'error');
-  }
 }
 
 // Migra datos de las rutas antiguas (públicas) a la rama segura, una sola vez
@@ -615,34 +685,40 @@ function setupFirebaseSync() {
         renderAll();
       }
     });
-    unsubscribers.push(() => firebase.onValue(r, () => {}, { onlyOnce: true }));
+    unsubscribers.push(unsub);
   }
   
   // Listen to events
   const eR = firebase.ref(firebaseDb, dbPath('events'));
   // Los eventos se guardan uno a uno, así que siempre aceptamos lo que llega de la nube
   // (antes se ignoraban cambios mientras se guardaba un turno y la copia se quedaba incompleta)
-  firebase.onValue(eR, snap => {
+  unsubscribers.push(firebase.onValue(eR, snap => {
     const val = snap.val();
     state.events = val || {};
-    restoreUnconfirmedDeletions();
     backupEventsLocally();
     cacheDataLocally();
     if (currentPage === 'events') renderEvents();
     renderCalendar();
-  });
+  }));
   
   // Listen to app config (PIN)
   const cR = firebase.ref(firebaseDb, dbPath('appConfig'));
-  firebase.onValue(cR, snap => {
+  unsubscribers.push(firebase.onValue(cR, snap => {
     const val = snap.val();
     if (val && !suppressFirebaseWrite) {
       state.appConfig = { ...state.appConfig, ...val };
     }
-  });
+  }));
+}
+
+// Solo se admiten enlaces web normales
+function isSafeLink(url) {
+  return /^https:\/\//i.test(url || '');
 }
 
 function normalizeDays(user) {
+  // Un color que no sea #rrggbb no se usa
+  (user.shifts || []).forEach(s => { if (s && !/^#[0-9a-f]{6}$/i.test(s.color)) s.color = '#5d706c'; });
   // Convert legacy {shiftId, hours} format to {shifts: [{shiftId, hours}]}
   if (!user.days) return;
   for (const key of Object.keys(user.days)) {
@@ -700,28 +776,6 @@ function saveSingleEvent(eventId) {
 function deviceLabel() {
   const uid = localStorage.getItem(STORAGE_KEY_LAST_USER) || 'user1';
   return (state.users[uid] && state.users[uid].name) || uid;
-}
-
-// Devuelve al calendario los eventos que acabaron en la papelera sin que nadie
-// pulsara "Eliminar" (no llevan la marca deletedByUser).
-function restoreUnconfirmedDeletions() {
-  if (!initialDataLoaded) return;
-  const ids = Object.keys(state.events || {}).filter(id => {
-    const ev = state.events[id];
-    // Se recupera si nadie lo borró a mano o si su día ya pasó (los pasados nunca se borran)
-    return ev && ev.deleted && (!ev.deletedByUser || (ev.date && ev.date < formatDate(new Date())));
-  });
-  ids.forEach(id => {
-    const ev = { ...state.events[id] };
-    delete ev.deleted;
-    delete ev.deletedAt;
-    state.events[id] = ev;
-    saveSingleEvent(id);
-  });
-  if (ids.length) {
-    console.log('Eventos recuperados de la papelera:', ids.length);
-    toast(`${ids.length} evento${ids.length === 1 ? '' : 's'} recuperado${ids.length === 1 ? '' : 's'} al calendario`, 'success');
-  }
 }
 
 // Eventos visibles (excluye los enviados a la papelera)
@@ -1121,7 +1175,7 @@ function openDaySheet(date) {
       evEl.className = 'event-item';
       evEl.innerHTML = `
         <div class="event-item-title">${escapeHtml(ev.title)}</div>
-        ${ev.time ? `<div class="event-item-time">⏰ ${ev.time}</div>` : ''}
+        ${ev.time ? `<div class="event-item-time">⏰ ${escapeHtml(ev.time)}</div>` : ''}
         ${ev.description ? `<div class="event-item-desc">${escapeHtml(ev.description)}</div>` : ''}
       `;
       evEl.onclick = () => { closeDaySheet(); setTimeout(() => openEventEditor(ev.id), 100); };
@@ -1662,7 +1716,7 @@ function openEventDaySheet(date) {
     evListHtml = dayEvents.map(ev => `
       <div class="event-item" onclick="closeDaySheet();setTimeout(()=>openEventEditor('${ev.id}'),100);">
         <div class="event-item-title">${escapeHtml(ev.title)}</div>
-        ${ev.time ? `<div class="event-item-time">⏰ ${ev.time}</div>` : ''}
+        ${ev.time ? `<div class="event-item-time">⏰ ${escapeHtml(ev.time)}</div>` : ''}
         ${ev.description ? `<div class="event-item-desc">${escapeHtml(ev.description)}</div>` : ''}
         ${ev.notifyMinutes != null ? `<div class="event-item-desc">🔔 Aviso ${formatNotifyTime(ev.notifyMinutes)}</div>` : ''}
       </div>
@@ -1697,7 +1751,7 @@ function buildEventEl(ev, past) {
     <div class="flex-between">
       <div style="flex:1;min-width:0;">
         <div class="event-item-title">${escapeHtml(ev.title)}</div>
-        <div class="event-item-time">📅 ${dateStr}${ev.time ? ' · ⏰ ' + ev.time : ''}</div>
+        <div class="event-item-time">📅 ${dateStr}${ev.time ? ' · ⏰ ' + escapeHtml(ev.time) : ''}</div>
         ${ev.description ? `<div class="event-item-desc">${escapeHtml(ev.description)}</div>` : ''}
         ${ev.notifyMinutes != null ? `<div class="event-item-desc">🔔 Aviso ${formatNotifyTime(ev.notifyMinutes)}</div>` : ''}
       </div>
@@ -1716,7 +1770,7 @@ function openEventEditor(eventId, prefilledDate) {
     <label class="input-label mt-12">Fecha</label>
     <input type="date" class="input-field" id="evDate" value="${ev ? ev.date : (prefilledDate || today)}">
     <label class="input-label mt-12">Hora (opcional)</label>
-    <input type="time" class="input-field" id="evTime" value="${ev && ev.time ? ev.time : ''}">
+    <input type="time" class="input-field" id="evTime" value="${ev && ev.time ? escapeHtml(ev.time) : ''}">
     <label class="input-label mt-12">Descripción</label>
     <textarea class="input-field" id="evDesc" placeholder="Detalles, lugar...">${ev && ev.description ? escapeHtml(ev.description) : ''}</textarea>
     <label class="input-label mt-12">Notificación</label>
@@ -1734,8 +1788,7 @@ function openEventEditor(eventId, prefilledDate) {
       <option value="10080">1 semana antes</option>
     </select>
   `, [
-    // Los eventos cuyo día ya pasó no se pueden eliminar: se quedan en el calendario (en rojo)
-    ...(ev && ev.date >= today ? [{ text: 'Eliminar', class: 'btn-danger', onClick: () => deleteEvent(eventId) }] : []),
+    ...(ev ? [{ text: 'Eliminar', class: 'btn-danger', onClick: () => deleteEvent(eventId) }] : []),
     { text: 'Cancelar', class: 'btn-secondary', onClick: closeModal },
     { text: 'Guardar', onClick: () => saveEvent(eventId) }
   ]);
@@ -1766,10 +1819,6 @@ function saveEvent(eventId) {
 function deleteEvent(eventId) {
   if (!confirm('¿Eliminar este evento?\n\nIrá a la papelera (Ajustes → Papelera de eventos) por si quieres recuperarlo.')) return;
   if (!state.events[eventId]) return;
-  if (state.events[eventId].date < formatDate(new Date())) {
-    toast('Los eventos pasados no se pueden eliminar', 'error');
-    return;
-  }
   state.events[eventId] = {
     ...state.events[eventId],
     deleted: true,
@@ -2034,7 +2083,7 @@ function buildPayrollEl(p) {
       <div class="payroll-amount"><div class="v">${formatMoney(p.net)}</div><div class="l">Neto</div></div>
       <div class="payroll-amount"><div class="v">${formatMoney(p.withheld)}</div><div class="l">Retenido</div></div>
     </div>
-    ${p.driveLink ? `<div class="payroll-file">
+    ${isSafeLink(p.driveLink) ? `<div class="payroll-file">
       🔗 <a href="${escapeHtml(p.driveLink)}" target="_blank" rel="noopener">Ver PDF en Drive</a>
     </div>` : ''}
   `;
@@ -2096,7 +2145,7 @@ async function tryReadPdfAmounts() {
     const file = fileInput.files[0];
     const buf = await file.arrayBuffer();
     pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-    const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+    const pdf = await pdfjsLib.getDocument({ data: buf, isEvalSupported: false }).promise;
     
     // Collect text items with position info for better extraction
     let allItems = [];
@@ -2334,6 +2383,7 @@ async function savePayroll(payrollId) {
   const withheld = parseFloat(document.getElementById('payWith').value) || 0;
   const driveLink = document.getElementById('payDrive').value.trim();
   
+  if (driveLink && !isSafeLink(driveLink)) { toast('El enlace debe empezar por https://', 'error'); return; }
   if (gross === 0 && net === 0 && withheld === 0) {
     if (!confirm('Todos los importes están a 0. ¿Guardar igualmente?')) return;
   }
@@ -2986,6 +3036,13 @@ function openSettings() {
     </div>
     
     <div class="settings-section" style="margin:0;">
+      ${firebaseConnected ? `<div class="settings-row" onclick="logoutAccount()">
+        <div>
+          <div class="settings-row-title">🔐 Cerrar sesión en este móvil</div>
+          <div class="settings-row-desc">Pedirá otra vez correo y contraseña</div>
+        </div>
+        <div class="settings-row-value">›</div>
+      </div>` : ''}
       <div class="settings-row" onclick="changeFirebaseConfig()">
         <div>
           <div class="settings-row-title">☁️ Configuración Firebase</div>
@@ -3112,6 +3169,9 @@ function restoreTrashedEvent(id) {
   const restored = { ...ev };
   delete restored.deleted;
   delete restored.deletedAt;
+  delete restored.deletedByUser;
+  delete restored.deletedVersion;
+  delete restored.deletedFrom;
   state.events[id] = restored;
   saveSingleEvent(id);
   renderEvents();
