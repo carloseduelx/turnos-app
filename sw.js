@@ -1,4 +1,4 @@
-const CACHE = 'turnos-v23';
+const CACHE = 'turnos-v24';
 const ASSETS = [
   './',
   './index.html',
