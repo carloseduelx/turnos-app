@@ -38,7 +38,7 @@ const PIN_LOCK_MINUTES = 5;
 const PIN_SESSION_MINUTES = 60 * 12; // re-pedir PIN tras 12h de inactividad
 
 // Versión de la app (sirve para comprobar que ambos móviles están actualizados)
-const APP_VERSION = 'v21';
+const APP_VERSION = 'v23';
 
 // Nombre de la carpeta de datos. NO es un secreto: la protección es la cuenta (Firebase Authentication)
 const DB_SECRET = '69bb413f8347c76ad8613fb53f8778a7df477b726fca2f11';
@@ -2120,6 +2120,37 @@ function renderStats() {
 // ==========================================================================
 // PAYROLLS
 // ==========================================================================
+// Suma una o varias nóminas. El IRPF puede faltar en las guardadas antes de tener ese campo
+function payrollSums(items) {
+  const sum = k => items.reduce((t, p) => t + (parseFloat(p[k]) || 0), 0);
+  const withIrpf = items.filter(p => p.irpf != null && p.irpf !== '');
+  const irpfGross = withIrpf.reduce((t, p) => t + (parseFloat(p.gross) || 0), 0);
+  const irpf = withIrpf.length ? withIrpf.reduce((t, p) => t + (parseFloat(p.irpf) || 0), 0) : null;
+  return {
+    gross: sum('gross'), net: sum('net'), withheld: sum('withheld'), irpf,
+    irpfPct: irpf != null && irpfGross > 0 ? (irpf / irpfGross) * 100 : null,
+    missing: items.length - withIrpf.length
+  };
+}
+
+function formatPct(n) {
+  return n.toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' %';
+}
+
+function payrollAmountsHtml(items) {
+  const t = payrollSums(items);
+  const box = (v, l) => `<div class="payroll-amount"><div class="v">${v}</div><div class="l">${l}</div></div>`;
+  return `
+    <div class="payroll-amounts" style="grid-template-columns:repeat(2,1fr);">
+      ${box(formatMoney(t.gross), 'Bruto')}
+      ${box(formatMoney(t.net), 'Neto')}
+      ${box(formatMoney(t.withheld), 'Total deducciones')}
+      ${box(t.irpf != null ? formatMoney(t.irpf) : '—', 'IRPF' + (t.irpfPct != null ? ' · ' + formatPct(t.irpfPct) : ''))}
+    </div>
+    ${t.missing && items.length > 1 ? `<div class="muted" style="font-size:11px;margin-top:6px;text-align:center;">${t.missing === 1 ? 'Falta el IRPF de 1 nómina' : `Falta el IRPF de ${t.missing} nóminas`}</div>` : ''}
+  `;
+}
+
 function renderPayrolls() {
   const user = state.users[state.currentUser];
   const all = Object.values(user.payrolls || {});
@@ -2127,21 +2158,11 @@ function renderPayrolls() {
   // Summary - current year
   const currentYear = new Date().getFullYear();
   const yearItems = all.filter(p => p.year === currentYear);
-  const yearGross = yearItems.reduce((sum, p) => sum + (parseFloat(p.gross)||0), 0);
-  const yearNet = yearItems.reduce((sum, p) => sum + (parseFloat(p.net)||0), 0);
-  const yearWith = yearItems.reduce((sum, p) => sum + (parseFloat(p.withheld)||0), 0);
   
   document.getElementById('payrollSummary').innerHTML = `
     <div class="stat-card" style="margin:0 0 12px;">
       <div class="stat-card-title">Total año ${currentYear}</div>
-      <div class="payroll-amounts">
-        <div class="payroll-amount"><div class="v">${formatMoney(yearGross)}</div><div class="l">Bruto</div></div>
-        <div class="payroll-amount"><div class="v">${formatMoney(yearNet)}</div><div class="l">Neto</div></div>
-        <div class="payroll-amount"><div class="v">${formatMoney(yearWith)}</div><div class="l">Retenido</div></div>
-      </div>
-      <div style="margin-top:10px;font-size:11px;color:var(--text-dim);text-align:center;">
-        IRPF estimado: ${yearGross > 0 ? ((yearWith/yearGross)*100).toFixed(1) + '%' : '—'}
-      </div>
+      ${payrollAmountsHtml(yearItems)}
       <button class="btn btn-secondary btn-sm btn-block mt-12" onclick="openPayrollChart()">📈 Comparativa mensual</button>
     </div>
   `;
@@ -2174,9 +2195,6 @@ function renderPayrolls() {
       const monthItems = byYear[year][m];
       // If multiple payrolls in this month, show a month total header
       if (monthItems.length > 1) {
-        const mGross = monthItems.reduce((sum, p) => sum + (parseFloat(p.gross) || 0), 0);
-        const mNet = monthItems.reduce((sum, p) => sum + (parseFloat(p.net) || 0), 0);
-        const mWith = monthItems.reduce((sum, p) => sum + (parseFloat(p.withheld) || 0), 0);
         const monthHeader = document.createElement('div');
         monthHeader.className = 'payroll-item';
         monthHeader.style.cssText = 'background:var(--panel-2);border:1px solid var(--accent);';
@@ -2187,11 +2205,7 @@ function renderPayrolls() {
               <div class="muted" style="font-size:11px;margin-top:2px;">${monthItems.length} nóminas acumuladas</div>
             </div>
           </div>
-          <div class="payroll-amounts">
-            <div class="payroll-amount"><div class="v">${formatMoney(mGross)}</div><div class="l">Bruto</div></div>
-            <div class="payroll-amount"><div class="v">${formatMoney(mNet)}</div><div class="l">Neto</div></div>
-            <div class="payroll-amount"><div class="v">${formatMoney(mWith)}</div><div class="l">Retenido</div></div>
-          </div>
+          ${payrollAmountsHtml(monthItems)}
         `;
         list.appendChild(monthHeader);
       }
@@ -2211,11 +2225,7 @@ function buildPayrollEl(p) {
       </div>
       <button class="icon-btn" onclick="openPayrollEditor('${p.id}')"><svg fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/></svg></button>
     </div>
-    <div class="payroll-amounts">
-      <div class="payroll-amount"><div class="v">${formatMoney(p.gross)}</div><div class="l">Bruto</div></div>
-      <div class="payroll-amount"><div class="v">${formatMoney(p.net)}</div><div class="l">Neto</div></div>
-      <div class="payroll-amount"><div class="v">${formatMoney(p.withheld)}</div><div class="l">Retenido</div></div>
-    </div>
+    ${payrollAmountsHtml([p])}
     ${isSafeLink(p.driveLink) ? `<div class="payroll-file">
       🔗 <a href="${escapeHtml(p.driveLink)}" target="_blank" rel="noopener">Ver PDF en Drive</a>
     </div>` : ''}
@@ -2246,9 +2256,9 @@ function openPayrollEditor(payrollId) {
     
     <div style="margin-top:14px;padding:12px;background:var(--panel);border-radius:10px;border:1px dashed var(--border);">
       <div class="section-title" style="margin:0 0 8px;">📄 Lectura automática del PDF</div>
-      <p class="muted" style="font-size:12px;margin:0 0 8px;">Sube el PDF, la app leerá los importes automáticamente. El archivo no se guarda — solo se usa para extraer los datos.</p>
-      <input type="file" class="input-field" id="payFile" accept="application/pdf">
-      <button class="btn btn-secondary btn-sm btn-block mt-8" onclick="tryReadPdfAmounts()">📄 Leer importes</button>
+      <p class="muted" style="font-size:12px;margin:0 0 8px;">Elige el PDF y la app rellena los importes sola. El archivo no se guarda — solo se usa para extraer los datos.</p>
+      <input type="file" class="input-field" id="payFile" accept="application/pdf" onchange="if (this.files.length) tryReadPdfAmounts()">
+      <button class="btn btn-secondary btn-sm btn-block mt-8" onclick="tryReadPdfAmounts()">📄 Volver a leer</button>
     </div>
     
     <label class="input-label mt-12">Bruto / Devengos (€)</label>
@@ -2257,8 +2267,11 @@ function openPayrollEditor(payrollId) {
     <label class="input-label mt-12">Neto / Líquido (€)</label>
     <input type="number" class="input-field" id="payNet" value="${p ? p.net : ''}" step="0.01" placeholder="0.00">
     
-    <label class="input-label mt-12">Importe retenido IRPF (€)</label>
+    <label class="input-label mt-12">Total deducciones (€)</label>
     <input type="number" class="input-field" id="payWith" value="${p ? p.withheld : ''}" step="0.01" placeholder="0.00">
+    
+    <label class="input-label mt-12">De ellas, IRPF retenido (€)</label>
+    <input type="number" class="input-field" id="payIrpf" value="${p && p.irpf != null ? p.irpf : ''}" step="0.01" placeholder="0.00">
     
     <label class="input-label mt-12">🔗 Enlace de Google Drive (recomendado)</label>
     <input type="url" class="input-field" id="payDrive" value="${p && p.driveLink ? escapeHtml(p.driveLink) : ''}" placeholder="https://drive.google.com/...">
@@ -2288,7 +2301,7 @@ async function tryReadPdfAmounts() {
       const tc = await page.getTextContent();
       tc.items.forEach(it => {
         if (it.str.trim()) {
-          allItems.push({ text: it.str, x: it.transform[4], y: it.transform[5] });
+          allItems.push({ text: it.str.trim(), x: it.transform[4], y: it.transform[5], page: i });
         }
       });
       fullText += tc.items.map(it => it.str).join(' ') + ' ';
@@ -2302,6 +2315,7 @@ async function tryReadPdfAmounts() {
     if (result.gross != null) document.getElementById('payGross').value = result.gross.toFixed(2);
     if (result.net != null) document.getElementById('payNet').value = result.net.toFixed(2);
     if (result.withheld != null) document.getElementById('payWith').value = result.withheld.toFixed(2);
+    document.getElementById('payIrpf').value = result.irpf != null ? result.irpf.toFixed(2) : '';
     
     if (result.detectedMonth != null) {
       document.getElementById('payMonth').value = result.detectedMonth;
@@ -2313,10 +2327,23 @@ async function tryReadPdfAmounts() {
     const found = [];
     if (result.gross != null) found.push('Bruto');
     if (result.net != null) found.push('Neto');
-    if (result.withheld != null) found.push('Retenido');
+    if (result.withheld != null) found.push('Deducciones');
     if (result.detectedMonth != null || result.detectedYear != null) found.push('Fecha');
     
-    if (found.length === 4) {
+    const labelEl = document.getElementById('payLabel');
+    if (result.detectedType && labelEl && !labelEl.value) labelEl.value = result.detectedType;
+    
+    document.getElementById('diagBtn')?.remove();
+    document.getElementById('diagBox')?.remove();
+    const adds = result.gross != null && result.net != null && result.withheld != null &&
+      Math.abs(result.gross - result.withheld - result.net) < 0.02;
+    if (found.length === 4 && !adds) {
+      toast('Los importes no cuadran. Compruébalos con la nómina.', 'error');
+      showDiagnosticButton();
+    } else if (found.length === 4 && result.irpf == null) {
+      toast('Leído todo menos el IRPF. Escríbelo a mano si lo hay.', 'info');
+      showDiagnosticButton();
+    } else if (found.length === 4) {
       toast(`✓ Todo leído correctamente. Revisa antes de guardar.`, 'success');
     } else if (found.length) {
       toast(`Leídos: ${found.join(', ')}. Si falta algo, pulsa "Ver números detectados".`, 'success');
@@ -2385,22 +2412,28 @@ function openDiagnostic() {
         <div style="display:flex;gap:4px;flex-direction:column;">
           <button class="btn btn-sm" style="padding:4px 8px;font-size:11px;" onclick="assignDiag(${n.value}, 'gross')">Bruto</button>
           <button class="btn btn-sm" style="padding:4px 8px;font-size:11px;background:var(--info);" onclick="assignDiag(${n.value}, 'net')">Neto</button>
-          <button class="btn btn-sm" style="padding:4px 8px;font-size:11px;background:var(--warning);color:#000;" onclick="assignDiag(${n.value}, 'withheld')">Retenido</button>
+          <button class="btn btn-sm" style="padding:4px 8px;font-size:11px;background:var(--warning);color:#000;" onclick="assignDiag(${n.value}, 'withheld')">Deducciones</button>
+          <button class="btn btn-sm btn-secondary" style="padding:4px 8px;font-size:11px;" onclick="assignDiag(${n.value}, 'irpf')">IRPF</button>
         </div>
       </div>
     `;
   });
   html += '</div>';
   
-  openModal('Números detectados en el PDF', html, [{ text: 'Cerrar', class: 'btn-secondary', onClick: closeModal }]);
+  document.getElementById('diagBox')?.remove();
+  const box = document.createElement('div');
+  box.id = 'diagBox';
+  box.style.marginTop = '10px';
+  box.innerHTML = html;
+  document.getElementById('diagBtn').after(box);
 }
 
 function assignDiag(value, field) {
-  const fieldMap = { gross: 'payGross', net: 'payNet', withheld: 'payWith' };
+  const fieldMap = { gross: 'payGross', net: 'payNet', withheld: 'payWith', irpf: 'payIrpf' };
   const el = document.getElementById(fieldMap[field]);
   if (el) {
     el.value = value.toFixed(2);
-    toast(`Asignado ${value.toFixed(2)}€ a ${field === 'gross' ? 'Bruto' : field === 'net' ? 'Neto' : 'Retenido'}`, 'success');
+    toast(`Asignado ${value.toFixed(2)}€ a ${field === 'gross' ? 'Bruto' : field === 'net' ? 'Neto' : field === 'irpf' ? 'IRPF' : 'Deducciones'}`, 'success');
   }
 }
 
@@ -2412,14 +2445,57 @@ function parseSpanishNumber(s) {
   return (!isNaN(n) && isFinite(n)) ? n : null;
 }
 
+// Lee los importes por su posición en la hoja: los números que están en la misma línea que
+// "TOTALS / Totales" (devengos y deducciones, cada uno bajo su columna) y "LIQUID / Líquido"
+function readPayrollByPosition(items) {
+  const amount = it => /^-?\d{1,3}(\.\d{3})*,\d{2}-?$/.test(it.text)
+    ? parseSpanishNumber(it.text.replace(/-/g, '')) * (it.text.includes('-') ? -1 : 1) : null;
+  const rowOf = re => {
+    const label = items.find(it => re.test(it.text));
+    if (!label) return [];
+    return items.filter(it => it.page === label.page && Math.abs(it.y - label.y) <= 4 && it.x > label.x && amount(it) != null)
+      .sort((a, b) => a.x - b.x);
+  };
+  const colEarn = items.find(it => /^(meritacions|devengos)$/i.test(it.text));
+  const colDed = items.find(it => /^deducc?ion(s|es)$/i.test(it.text));
+  const totals = rowOf(/^totals?\s*\/\s*totales/i);
+  const net = rowOf(/^l[ií]quid\s*\/\s*l[ií]quido/i);
+  if (!totals.length || !net.length || !colEarn || !colDed) return null;
+  const limit = (colEarn.x + colDed.x) / 2;
+  const earn = totals.find(it => it.x < limit), ded = totals.find(it => it.x >= limit);
+  const out = { gross: earn ? amount(earn) : 0, withheld: ded ? amount(ded) : 0, net: amount(net[net.length - 1]) };
+  // Solo se da por bueno si cuadra: devengos - deducciones = líquido
+  return Math.abs(out.gross - out.withheld - out.net) < 0.02 ? out : null;
+}
+
+// Suma las líneas "RETENCION IRPF" (puede haber más de una si hay atrasos)
+function readIrpf(text, items) {
+  const label = /retenci\S*\s.*i\.?r\.?p\.?f/i;
+  const num = /-?\d{1,3}(?:\.\d{3})*,\d{2}-?/;
+  const toNum = t => parseSpanishNumber(t.replace(/-/g, '')) * (t.includes('-') ? -1 : 1);
+  const found = [];
+  items.filter(it => label.test(it.text)).forEach(l => {
+    const right = items.filter(it => it.page === l.page && Math.abs(it.y - l.y) <= 4 && it.x > l.x && num.test(it.text))
+      .sort((a, b) => b.x - a.x)[0];
+    const m = (right ? right.text : l.text).match(num);
+    if (m) found.push(toNum(m[0]));
+  });
+  if (!found.length) {
+    const m = text.match(/retenci\S*\s+(?:de\s+)?i\.?r\.?p\.?f\.?\s+(-?\d{1,3}(?:\.\d{3})*,\d{2})/i);
+    if (m) found.push(toNum(m[1]));
+  }
+  return found.length ? Math.round(found.reduce((a, b) => a + b, 0) * 100) / 100 : null;
+}
+
 function extractPayrollNumbers(text, items) {
-  const result = { gross: null, net: null, withheld: null, detectedMonth: null, detectedYear: null };
+  const result = { gross: null, net: null, withheld: null, irpf: readIrpf(text, items || []), detectedMonth: null, detectedYear: null };
   
   // === Period detection ===
-  const periodMatch = text.match(/(\d{2})\/(\d{4})\s*-?\s*Normal/i);
+  const periodMatch = text.match(/(?:^|[^\d/])(\d{2})\/(\d{4})\s*-\s*([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ.]*)/);
   if (periodMatch) {
     result.detectedMonth = parseInt(periodMatch[1]) - 1;
     result.detectedYear = parseInt(periodMatch[2]);
+    if (!/^normal$/i.test(periodMatch[3])) result.detectedType = periodMatch[3];
   } else {
     const rangeMatch = text.match(/\d{2}\/(\d{2})\/(\d{4})\s*-\s*\d{2}\/\d{2}\/\d{4}/);
     if (rangeMatch) {
@@ -2427,6 +2503,9 @@ function extractPayrollNumbers(text, items) {
       result.detectedYear = parseInt(rangeMatch[2]);
     }
   }
+  
+  const byPosition = readPayrollByPosition(items || []);
+  if (byPosition) return Object.assign(result, byPosition);
   
   // === Strategy A: Read directly from "TOTALS / Totales" and "LIQUID / Líquido" ===
   // Most reliable for Generalitat Valenciana format
@@ -2514,6 +2593,9 @@ async function savePayroll(payrollId) {
   const gross = parseFloat(document.getElementById('payGross').value) || 0;
   const net = parseFloat(document.getElementById('payNet').value) || 0;
   const withheld = parseFloat(document.getElementById('payWith').value) || 0;
+  const irpfText = document.getElementById('payIrpf').value.trim();
+  const irpf = irpfText === '' ? null : (parseFloat(irpfText) || 0);
+  if (irpf != null && irpf > withheld + 0.005) { toast('El IRPF no puede ser mayor que el total de deducciones', 'error'); return; }
   const driveLink = document.getElementById('payDrive').value.trim();
   
   if (driveLink && !isSafeLink(driveLink)) { toast('El enlace debe empezar por https://', 'error'); return; }
@@ -2528,7 +2610,7 @@ async function savePayroll(payrollId) {
   user.payrolls[id] = { 
     id, month, year, 
     label: label || null, 
-    gross, net, withheld, 
+    gross, net, withheld, irpf,
     driveLink: driveLink || null,
     updatedAt: Date.now()
   };
@@ -3411,9 +3493,9 @@ function exportStatsExcel() {
   XLSX.utils.book_append_sheet(wb, ws2, 'Resumen');
   
   // Payrolls sheet
-  const payRows = [['Año', 'Mes', 'Etiqueta', 'Bruto', 'Neto', 'Retenido']];
+  const payRows = [['Año', 'Mes', 'Etiqueta', 'Bruto', 'Neto', 'Total deducciones', 'IRPF retenido']];
   Object.values(user.payrolls || {}).sort((a,b) => (a.year-b.year)||(a.month-b.month)).forEach(p => {
-    payRows.push([p.year, MONTHS[p.month], p.label || '', p.gross, p.net, p.withheld]);
+    payRows.push([p.year, MONTHS[p.month], p.label || '', p.gross, p.net, p.withheld, p.irpf ?? '']);
   });
   if (payRows.length > 1) {
     const ws3 = XLSX.utils.aoa_to_sheet(payRows);
