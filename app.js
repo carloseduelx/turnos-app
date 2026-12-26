@@ -13,6 +13,11 @@ const DEFAULT_SHIFTS = [
   { id: 'LD', code: 'LD', name: 'Libre Disp.', color: '#a855f7', hours: 0 },
 ];
 
+// Copia nueva cada vez: así editar un turno de una persona no toca los de la otra
+function defaultShifts() {
+  return DEFAULT_SHIFTS.map(s => ({ ...s }));
+}
+
 const COLOR_PALETTE = [
   '#e11d48','#facc15','#1e1e1e','#86efac','#22c55e','#3b82f6',
   '#1e3a8a','#a855f7','#ec4899','#14b8a6','#f97316','#06b6d4',
@@ -33,7 +38,7 @@ const PIN_LOCK_MINUTES = 5;
 const PIN_SESSION_MINUTES = 60 * 12; // re-pedir PIN tras 12h de inactividad
 
 // Versión de la app (sirve para comprobar que ambos móviles están actualizados)
-const APP_VERSION = 'v19';
+const APP_VERSION = 'v21';
 
 // Nombre de la carpeta de datos. NO es un secreto: la protección es la cuenta (Firebase Authentication)
 const DB_SECRET = '69bb413f8347c76ad8613fb53f8778a7df477b726fca2f11';
@@ -47,8 +52,8 @@ function dbPath(path) {
 // ==========================================================================
 let state = {
   users: {
-    user1: { name: 'Persona 1', shifts: [...DEFAULT_SHIFTS], days: {}, notes: {}, payrolls: {}, tenure: { startDate: null, manualDaysBefore: 0, periods: [], monthlyChecks: {} }, vacations: { totalPerYear: 22, ldPerYear: 0 } },
-    user2: { name: 'Persona 2', shifts: [...DEFAULT_SHIFTS], days: {}, notes: {}, payrolls: {}, tenure: { startDate: null, manualDaysBefore: 0, periods: [], monthlyChecks: {} }, vacations: { totalPerYear: 22, ldPerYear: 0 } },
+    user1: { name: 'Persona 1', shifts: defaultShifts(), days: {}, notes: {}, payrolls: {}, tenure: { startDate: null, manualDaysBefore: 0, periods: [], monthlyChecks: {} }, vacations: { totalPerYear: 22, ldPerYear: 0 } },
+    user2: { name: 'Persona 2', shifts: defaultShifts(), days: {}, notes: {}, payrolls: {}, tenure: { startDate: null, manualDaysBefore: 0, periods: [], monthlyChecks: {} }, vacations: { totalPerYear: 22, ldPerYear: 0 } },
   },
   events: {}, // shared events
   appConfig: { pinHash: null, pinEnabled: false }, // shared app config
@@ -255,16 +260,9 @@ function loadInitialData() {
         firebase.get(firebase.ref(firebaseDb, dbPath('events')))
       ]);
     }).then(([u1, u2, ev]) => {
-      if (u1.val()) state.users.user1 = { ...state.users.user1, ...u1.val() };
-      if (u2.val()) state.users.user2 = { ...state.users.user2, ...u2.val() };
+      if (u1.val()) applyRemoteUser('user1', u1.val());
+      if (u2.val()) applyRemoteUser('user2', u2.val());
       if (ev.val()) state.events = ev.val();
-      // Ensure structure
-      for (const uid of ['user1','user2']) {
-        if (!state.users[uid].shifts || !state.users[uid].shifts.length) state.users[uid].shifts = [...DEFAULT_SHIFTS];
-        if (!state.users[uid].tenure) state.users[uid].tenure = { startDate: null, manualDaysBefore: 0, periods: [], monthlyChecks: {} };
-        if (!state.users[uid].tenure.periods) state.users[uid].tenure.periods = [];
-        normalizeDays(state.users[uid]);
-      }
       initialDataLoaded = true; // ya es seguro escribir
       isOfflineMode = false;
       if (offlineFallbackTimer) { clearTimeout(offlineFallbackTimer); offlineFallbackTimer = null; }
@@ -274,6 +272,7 @@ function loadInitialData() {
       setupFirebaseSync();
       showApp();
       updateSyncDot(true);
+      scheduleNotifications();
     }).catch(err => {
       console.error('Initial fetch error', err);
       if (/permission.denied/i.test(String((err && (err.code || '')) + ' ' + (err && err.message)))) {
@@ -670,20 +669,10 @@ function setupFirebaseSync() {
     const r = firebase.ref(firebaseDb, dbPath(`users/${uid}`));
     const unsub = firebase.onValue(r, snap => {
       const val = snap.val();
-      if (val && !suppressFirebaseWrite) {
-        state.users[uid] = { ...state.users[uid], ...val };
-        if (!state.users[uid].shifts || !state.users[uid].shifts.length) state.users[uid].shifts = [...DEFAULT_SHIFTS];
-        if (!state.users[uid].days) state.users[uid].days = {};
-        if (!state.users[uid].notes) state.users[uid].notes = {};
-        if (!state.users[uid].payrolls) state.users[uid].payrolls = {};
-        if (!state.users[uid].tenure) state.users[uid].tenure = { startDate: null, manualDaysBefore: 0, periods: [], monthlyChecks: {} };
-        if (!state.users[uid].tenure.periods) state.users[uid].tenure.periods = [];
-        if (!state.users[uid].vacations) state.users[uid].vacations = { totalPerYear: 22, ldPerYear: 0 };
-        // Normalize days to multi-shift format
-        normalizeDays(state.users[uid]);
-        cacheDataLocally();
-        renderAll();
-      }
+      if (!val) return;
+      applyRemoteUser(uid, val);
+      cacheDataLocally();
+      renderAll();
     });
     unsubscribers.push(unsub);
   }
@@ -709,6 +698,82 @@ function setupFirebaseSync() {
       state.appConfig = { ...state.appConfig, ...val };
     }
   }));
+}
+
+// Última versión conocida en la nube de cada persona. Al guardar solo se envía lo que
+// ha cambiado respecto a ella, para no pisar lo que se haya editado en el otro móvil.
+const syncedUsers = { user1: {}, user2: {} };
+
+function plainCopy(v) {
+  return JSON.parse(JSON.stringify(v));
+}
+
+function applyRemoteUser(uid, val) {
+  const u = state.users[uid]; // se modifica el mismo objeto: los formularios abiertos siguen siendo válidos
+  if (val.name) u.name = val.name;
+  u.holidayColor = val.holidayColor || DEFAULT_HOLIDAY_COLOR;
+  u.shifts = val.shifts && val.shifts.length ? val.shifts : defaultShifts();
+  u.days = val.days || {};
+  u.notes = val.notes || {};
+  u.payrolls = val.payrolls || {};
+  u.tenure = { startDate: null, endDate: null, manualDaysBefore: 0, periods: [], monthlyChecks: {}, ...(val.tenure || {}) };
+  u.vacations = { totalPerYear: 22, ldPerYear: 0, ...(val.vacations || {}) };
+  normalizeDays(u);
+  syncedUsers[uid] = plainCopy(u);
+}
+
+// ---- Festivos trabajados: marca "F" sobre un turno concreto ({ shiftId, hours, holiday: true }) ----
+const DEFAULT_HOLIDAY_COLOR = '#ffd54a';
+
+function holidayColor(user) {
+  return /^#[0-9a-f]{6}$/i.test(user.holidayColor || '') ? user.holidayColor : DEFAULT_HOLIDAY_COLOR;
+}
+
+// corner: posición y esquina redondeada, en CSS
+function holidayBadge(user, corner) {
+  const color = holidayColor(user);
+  const el = document.createElement('div');
+  el.className = 'holiday-badge';
+  el.textContent = 'F';
+  el.title = 'Festivo';
+  el.style.cssText = `position:absolute;${corner};background:${color};color:${isColorDark(color) ? '#fff' : '#0a0a0a'};font-size:11px;font-weight:700;line-height:1;padding:3px 5px;z-index:3;`;
+  return el;
+}
+
+// Festivos trabajados (con horas) entre los días que cumplan el filtro
+function holidayTotals(user, inPeriod) {
+  let days = 0, hours = 0;
+  for (const [key, val] of Object.entries(user.days)) {
+    if (!inPeriod(new Date(key + 'T00:00:00'))) continue;
+    const h = getDayShifts(val).filter(ds => ds.holiday).reduce((sum, ds) => sum + (ds.hours || 0), 0);
+    if (h > 0) { days++; hours += h; }
+  }
+  return { days, hours };
+}
+
+function statsHolidays(user) {
+  return holidayTotals(user, d => d.getFullYear() === state.statsYear &&
+    (state.statsMode !== 'month' || d.getMonth() === state.statsMonth));
+}
+
+// Devuelve { 'days/2026-12-26': {...}, 'notes/2026-12-26': null, ... } solo con las diferencias
+function diffUser(before, after) {
+  const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
+  const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  const out = {};
+  for (const k of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    const a = before[k], b = after[k];
+    if (same(a, b)) continue;
+    if (isObj(b) && (isObj(a) || a == null)) {
+      const old = a || {};
+      for (const c of new Set([...Object.keys(old), ...Object.keys(b)])) {
+        if (!same(old[c], b[c])) out[`${k}/${c}`] = b[c] ?? null;
+      }
+    } else {
+      out[k] = b ?? null;
+    }
+  }
+  return out;
 }
 
 // Solo se admiten enlaces web normales
@@ -751,10 +816,12 @@ function saveUser(uid) {
     toast(isOfflineMode ? 'Sin conexión: no se pueden guardar cambios' : 'Aún cargando datos, espera unos segundos', 'error');
     return;
   }
-  suppressFirebaseWrite = true;
-  firebase.set(firebase.ref(firebaseDb, dbPath(`users/${uid}`)), state.users[uid])
-    .then(() => { setTimeout(() => suppressFirebaseWrite = false, 200); })
-    .catch(err => { console.error(err); toast('Error guardando: ' + err.message, 'error'); suppressFirebaseWrite = false; });
+  const current = plainCopy(state.users[uid]);
+  const changes = diffUser(syncedUsers[uid], current);
+  if (!Object.keys(changes).length) return;
+  syncedUsers[uid] = current;
+  firebase.update(firebase.ref(firebaseDb, dbPath(`users/${uid}`)), changes)
+    .catch(err => { console.error(err); toast('Error guardando: ' + err.message, 'error'); });
 }
 
 // Guarda UN evento concreto (no toca el resto)
@@ -821,8 +888,10 @@ function saveEvents() {
   }
   suppressFirebaseWrite = true;
   // Escribir evento a evento: nunca se toca la lista completa
-  const writes = Object.keys(state.events).map(id =>
-    firebase.set(firebase.ref(firebaseDb, dbPath(`events/${id}`)), state.events[id])
+  // (se usa una copia porque state.events se actualiza con cada escritura)
+  const all = { ...state.events };
+  const writes = Object.keys(all).map(id =>
+    firebase.set(firebase.ref(firebaseDb, dbPath(`events/${id}`)), all[id])
   );
   Promise.all(writes)
     .then(() => { setTimeout(() => suppressFirebaseWrite = false, 200); })
@@ -833,7 +902,7 @@ function mergeStateData(data) {
   if (data.users) {
     for (const uid of ['user1', 'user2']) {
       if (data.users[uid]) state.users[uid] = { ...state.users[uid], ...data.users[uid] };
-      if (!state.users[uid].shifts || !state.users[uid].shifts.length) state.users[uid].shifts = [...DEFAULT_SHIFTS];
+      if (!state.users[uid].shifts || !state.users[uid].shifts.length) state.users[uid].shifts = defaultShifts();
       if (!state.users[uid].tenure) state.users[uid].tenure = { startDate: null, manualDaysBefore: 0, periods: [], monthlyChecks: {} };
       if (!state.users[uid].tenure.periods) state.users[uid].tenure.periods = [];
       normalizeDays(state.users[uid]);
@@ -1004,6 +1073,12 @@ function buildDayCell(year, month, day, otherMonth) {
     }
   }
   
+  // Marca de festivo: esquina superior izquierda (o de su mitad, si es el 2º turno)
+  const visibleShifts = dayShifts.filter(ds => user.shifts.some(s => s.id === ds.shiftId));
+  visibleShifts.forEach((ds, i) => {
+    if (ds.holiday) cell.appendChild(holidayBadge(user, `top:${i === 0 ? '0' : '50%'};left:0;border-radius:0 0 8px 0`));
+  });
+  
   // Note dot
   if (user.notes[dateKey]) {
     const noteDot = document.createElement('div');
@@ -1065,12 +1140,18 @@ function buildCombinedDayCell(year, month, day, otherMonth) {
     cell.appendChild(tri);
   }
   
+  // Marca de festivo de cada persona, en su esquina
+  const hol1 = sh1.length > 0 && d1.some(ds => ds.holiday);
+  const hol2 = sh2.length > 0 && d2.some(ds => ds.holiday);
+  if (hol1) cell.appendChild(holidayBadge(u1, 'top:0;left:0;border-radius:0 0 8px 0'));
+  if (hol2) cell.appendChild(holidayBadge(u2, 'bottom:0;right:0;border-radius:8px 0 0 0'));
+  
   // User1 label (top-left) - join codes with + for multiple shifts
   if (sh1.length) {
     const label1 = sh1.map(s => s.code).join('+');
     const el1 = document.createElement('div');
     const big = sh1.length > 1 ? '11' : '14';
-    el1.style.cssText = `position:absolute;top:3px;left:4px;font-size:${big}px;font-weight:700;color:${isColorDark(c1)?'#fff':'#0a0a0a'};z-index:2;line-height:1;text-shadow:0 1px 1px rgba(0,0,0,0.25);`;
+    el1.style.cssText = `position:absolute;top:${hol1 ? 21 : 3}px;left:4px;font-size:${big}px;font-weight:700;color:${isColorDark(c1)?'#fff':'#0a0a0a'};z-index:2;line-height:1;text-shadow:0 1px 1px rgba(0,0,0,0.25);`;
     el1.textContent = label1;
     cell.appendChild(el1);
   }
@@ -1080,7 +1161,7 @@ function buildCombinedDayCell(year, month, day, otherMonth) {
     const label2 = sh2.map(s => s.code).join('+');
     const el2 = document.createElement('div');
     const big = sh2.length > 1 ? '11' : '14';
-    el2.style.cssText = `position:absolute;bottom:3px;right:4px;font-size:${big}px;font-weight:700;color:${isColorDark(c2)?'#fff':'#0a0a0a'};z-index:2;line-height:1;text-shadow:0 1px 1px rgba(0,0,0,0.25);`;
+    el2.style.cssText = `position:absolute;bottom:${hol2 ? 21 : 3}px;right:4px;font-size:${big}px;font-weight:700;color:${isColorDark(c2)?'#fff':'#0a0a0a'};z-index:2;line-height:1;text-shadow:0 1px 1px rgba(0,0,0,0.25);`;
     el2.textContent = label2;
     cell.appendChild(el2);
   }
@@ -1113,8 +1194,6 @@ function changeMonth(delta) {
   if (state.viewMonth < 0) { state.viewMonth = 11; state.viewYear--; }
   else if (state.viewMonth > 11) { state.viewMonth = 0; state.viewYear++; }
   renderCalendar();
-  // Auto-check end of past month
-  checkMonthEndPrompt();
 }
 
 function goToToday() {
@@ -1148,6 +1227,7 @@ function openDaySheet(date) {
     <div class="section">
       <div class="section-title flex-between"><span>Turnos del día</span><span class="muted" style="font-size:10px;text-transform:none;letter-spacing:0;">Hasta 2 turnos</span></div>
       <div id="daySlots"></div>
+      ${dayShifts.length && dateKey >= formatDate(new Date()) ? googleCalendarButton({ title: 'Turno ' + user.name + ': ' + describeDayShifts(user, dateKey), date: dateKey }) : ''}
     </div>
     <div class="section">
       <div class="section-title">Nota del día</div>
@@ -1242,6 +1322,11 @@ function renderDaySlot(idx, user, label) {
         <label class="input-label">Horas</label>
         <input type="number" class="input-field" data-hours-slot="${idx}" value="${hoursValue}" step="0.5" min="0" max="24" placeholder="Horas" onchange="updateSlotHours(${idx}, this.value)">
       </div>
+      ${currentShift ? `<label style="display:flex;align-items:center;gap:10px;margin-top:8px;padding:12px;background:var(--panel);border:1px solid var(--border);border-radius:var(--radius-sm);cursor:pointer;">
+        <input type="checkbox" data-holiday-slot="${idx}" ${slot.holiday ? 'checked' : ''} onchange="updateSlotHoliday(${idx}, this.checked)" style="width:20px;height:20px;margin:0;accent-color:var(--accent);">
+        <span style="flex:1;font-size:14px;">Es festivo</span>
+        <span style="background:${holidayColor(user)};color:${isColorDark(holidayColor(user)) ? '#fff' : '#0a0a0a'};font-size:11px;font-weight:700;line-height:1;padding:4px 6px;border-radius:5px;">F</span>
+      </label>` : ''}
     </div>
   `;
 }
@@ -1258,7 +1343,9 @@ function selectDaySlotShift(slot, shiftId) {
       window._editingShifts[0] = null;
     }
   } else {
-    window._editingShifts[slot] = { shiftId, hours: shift.hours };
+    // Cambiar de turno conserva la marca de festivo
+    const wasHoliday = window._editingShifts[slot]?.holiday;
+    window._editingShifts[slot] = { shiftId, hours: shift.hours, ...(wasHoliday ? { holiday: true } : {}) };
   }
   // Clean up nulls
   window._editingShifts = window._editingShifts.filter(x => x && x.shiftId);
@@ -1270,6 +1357,19 @@ function updateSlotHours(slot, val) {
   if (window._editingShifts[slot]) {
     window._editingShifts[slot].hours = h;
   }
+}
+
+function updateSlotHoliday(slot, on) {
+  const ds = window._editingShifts[slot];
+  if (!ds) return;
+  if (on) ds.holiday = true;
+  else delete ds.holiday;
+}
+
+function updateHolidayColor(color) {
+  state.users[state.currentUser].holidayColor = color;
+  saveUser(state.currentUser);
+  renderCalendar();
 }
 
 function addSecondShift() {
@@ -1359,6 +1459,10 @@ function openShiftEditor() {
     <div class="muted" style="margin-bottom:10px;">Edita, añade o elimina tipos de turno para <strong>${escapeHtml(user.name)}</strong>.</div>
     <div class="shift-edit-list" id="shiftEditList"></div>
     <button class="btn btn-secondary btn-block mt-12" onclick="addShift()">+ Añadir turno</button>
+    <label class="flex-between mt-16" style="gap:12px;padding-top:14px;border-top:1px solid var(--border);cursor:pointer;">
+      <span><span style="font-size:14px;font-weight:500;">Color de la etiqueta de festivo (F)</span><br><span class="muted" style="font-size:12px;">Pulsa el color para cambiarlo</span></span>
+      <input type="color" id="holidayColorInput" value="${holidayColor(user)}" onchange="updateHolidayColor(this.value)" style="width:48px;height:36px;flex-shrink:0;padding:2px;border:1px solid var(--border);border-radius:8px;background:var(--panel);cursor:pointer;">
+    </label>
   `, [
     { text: 'Cerrar', class: 'btn-secondary', onClick: closeModal }
   ]);
@@ -1431,7 +1535,13 @@ function openLegend() {
       </div>
       <div class="stat-values"><span class="v1">${s.hours}h</span></div>
     </div>
-  `).join('');
+  `).join('') + `
+    <div class="stat-row">
+      <div class="shift-tag">
+        <div style="background:${holidayColor(user)};color:${isColorDark(holidayColor(user)) ? '#fff' : '#0a0a0a'};font-size:11px;font-weight:700;line-height:1;padding:3px 5px;border-radius:0 0 8px 0;">F</div>
+        Turno en festivo
+      </div>
+    </div>`;
   openModal('Leyenda de turnos', `<div class="muted" style="margin-bottom:8px;">${escapeHtml(user.name)}</div>${items}<button class="btn btn-secondary btn-block mt-12" onclick="closeModal();openShiftEditor()">Editar tipos</button>`, [{ text: 'Cerrar', class: 'btn-secondary', onClick: closeModal }]);
 }
 
@@ -1719,6 +1829,7 @@ function openEventDaySheet(date) {
         ${ev.time ? `<div class="event-item-time">⏰ ${escapeHtml(ev.time)}</div>` : ''}
         ${ev.description ? `<div class="event-item-desc">${escapeHtml(ev.description)}</div>` : ''}
         ${ev.notifyMinutes != null ? `<div class="event-item-desc">🔔 Aviso ${formatNotifyTime(ev.notifyMinutes)}</div>` : ''}
+        ${ev.date >= formatDate(new Date()) ? googleCalendarButton(ev) : ''}
       </div>
     `).join('');
   } else {
@@ -1787,6 +1898,8 @@ function openEventEditor(eventId, prefilledDate) {
       <option value="2880">2 días antes</option>
       <option value="10080">1 semana antes</option>
     </select>
+    <p class="muted" style="font-size:12px;margin:6px 0 0;">Este aviso solo salta con la app abierta. Para que avise siempre, ${ev ? 'añádelo' : 'guarda el evento y añádelo'} a Google Calendar.</p>
+    ${ev && ev.date >= today ? googleCalendarButton(ev) : ''}
   `, [
     ...(ev ? [{ text: 'Eliminar', class: 'btn-danger', onClick: () => deleteEvent(eventId) }] : []),
     { text: 'Cancelar', class: 'btn-secondary', onClick: closeModal },
@@ -1814,6 +1927,13 @@ function saveEvent(eventId) {
   renderCalendar();
   scheduleNotifications();
   toast('Guardado', 'success');
+  // Evento nuevo de hoy o futuro: ofrecer que avise el propio móvil
+  if (!eventId && date >= formatDate(new Date())) {
+    openModal('Evento guardado', `
+      <p style="margin-top:0;">¿Quieres que el móvil te avise? Añádelo a Google Calendar y pulsa Guardar allí.</p>
+      ${googleCalendarButton({ title, date, time, description: desc })}
+    `, [{ text: 'Ahora no', class: 'btn-secondary', onClick: closeModal }]);
+  }
 }
 
 function deleteEvent(eventId) {
@@ -1896,6 +2016,19 @@ function renderStats() {
       </div>
     </div>
   `;
+  
+  const hol = statsHolidays(user);
+  if (hol.days) {
+    html += `
+      <div class="stat-card">
+        <div class="stat-card-title">Festivos trabajados</div>
+        <div class="stat-summary">
+          <div class="stat-item"><div class="num">${hol.days}</div><div class="lbl">${hol.days === 1 ? 'Día' : 'Días'}</div></div>
+          <div class="stat-item"><div class="num">${hol.hours.toFixed(1)}</div><div class="lbl">Horas</div></div>
+        </div>
+      </div>
+    `;
+  }
   
   // Breakdown by shift type
   if (totalDays > 0) {
@@ -2504,10 +2637,6 @@ function renderTenure() {
     if (startDate && d < startDate) continue;
     if (endDate && d > endDate) continue;
     if (d > today) continue;
-    // Apply monthly check
-    const monthKey = key.slice(0, 7);
-    const check = t.monthlyChecks?.[monthKey];
-    if (check && check.excludedDays && check.excludedDays.includes(key)) continue;
     workedDaysFromApp++;
   }
   
@@ -2582,13 +2711,6 @@ function renderTenure() {
         </div>
         <div class="settings-row-value">›</div>
       </div>
-      <div class="settings-row" onclick="openMonthlyCheck()">
-        <div>
-          <div class="settings-row-title">Validación mensual</div>
-          <div class="settings-row-desc">Confirmar días de alta del mes pasado</div>
-        </div>
-        <div class="settings-row-value">›</div>
-      </div>
     </div>
     
     ${periodsHtml}
@@ -2598,7 +2720,7 @@ function renderTenure() {
         ${startDate ? `Contrato actual: ${startDate.toLocaleDateString('es-ES')}${endDate ? ' → ' + endDate.toLocaleDateString('es-ES') : ' (sin fin)'}<br>` : ''}
         ${periodsDays ? `${periodsDays} días de periodos previos<br>` : ''}
         ${t.manualDaysBefore ? `${t.manualDaysBefore} días manuales extra<br>` : ''}
-        ${workedDaysFromApp} días trabajados en la app
+        ${workedDaysFromApp} días de alta en la app (todos los días con turno)
       </div>
     </div>
   `;
@@ -2755,91 +2877,6 @@ function savePeriod(idx) {
   closeModal();
   renderTenure();
   toast('Guardado', 'success');
-}
-
-function openMonthlyCheck(targetMonth) {
-  const user = state.users[state.currentUser];
-  const now = new Date();
-  let year, month;
-  if (targetMonth) {
-    [year, month] = targetMonth.split('-').map(Number);
-    month -= 1;
-  } else {
-    const d = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-    year = d.getFullYear(); month = d.getMonth();
-  }
-  const monthKey = `${year}-${String(month+1).padStart(2,'0')}`;
-  const check = user.tenure.monthlyChecks?.[monthKey] || { excludedDays: [], confirmed: false };
-  
-  // List days with any shift in that month (all count for tenure)
-  const workedDays = [];
-  for (const [key, val] of Object.entries(user.days)) {
-    const shifts = getDayShifts(val);
-    if (!shifts.length) continue;
-    if (!key.startsWith(monthKey)) continue;
-    // Use first shift for display
-    const firstShift = user.shifts.find(s => s.id === shifts[0].shiftId);
-    if (!firstShift) continue;
-    const totalHours = shifts.reduce((sum, ds) => sum + (ds.hours || 0), 0);
-    workedDays.push({ key, shift: firstShift, hours: totalHours });
-  }
-  
-  let html = `<div class="muted" style="margin-bottom:10px;">${MONTHS[month]} ${year}: marca los días en los que <strong>no</strong> estabas de alta.</div>`;
-  if (!workedDays.length) {
-    html += `<div class="empty" style="padding:20px 0;"><div class="empty-desc">Sin días trabajados</div></div>`;
-  } else {
-    html += `<div style="max-height:300px;overflow-y:auto;">`;
-    workedDays.sort((a,b) => a.key.localeCompare(b.key)).forEach(d => {
-      const date = new Date(d.key + 'T00:00:00');
-      const checked = check.excludedDays.includes(d.key);
-      html += `
-        <label style="display:flex;align-items:center;gap:10px;padding:8px;border-bottom:1px solid var(--border);cursor:pointer;">
-          <input type="checkbox" data-day="${d.key}" ${checked ? 'checked' : ''} style="width:18px;height:18px;">
-          <div style="flex:1;">
-            <div style="font-weight:500;">${date.toLocaleDateString('es-ES', { weekday: 'short', day: 'numeric', month: 'short' })}</div>
-            <div class="muted" style="font-size:12px;">${escapeHtml(d.shift.code)} · ${d.hours}h</div>
-          </div>
-          <div style="width:12px;height:12px;border-radius:50%;background:${d.shift.color};"></div>
-        </label>
-      `;
-    });
-    html += `</div>`;
-  }
-  
-  openModal('Validar antigüedad', html, [
-    { text: 'Cancelar', class: 'btn-secondary', onClick: closeModal },
-    { text: 'Confirmar', onClick: () => {
-      const excluded = Array.from(document.querySelectorAll('[data-day]:checked')).map(c => c.dataset.day);
-      if (!user.tenure.monthlyChecks) user.tenure.monthlyChecks = {};
-      user.tenure.monthlyChecks[monthKey] = { excludedDays: excluded, confirmed: true, confirmedAt: Date.now() };
-      saveUser(state.currentUser);
-      closeModal();
-      renderTenure();
-      toast(`${MONTHS[month]} validado`, 'success');
-    }}
-  ]);
-}
-
-function checkMonthEndPrompt() {
-  // If today is the 1st-5th of month, prompt for previous month if not confirmed
-  const today = new Date();
-  if (today.getDate() > 7) return;
-  const user = state.users[state.currentUser];
-  if (!user.tenure.startDate) return;
-  const prev = new Date(today.getFullYear(), today.getMonth() - 1, 1);
-  const monthKey = `${prev.getFullYear()}-${String(prev.getMonth()+1).padStart(2,'0')}`;
-  const check = user.tenure.monthlyChecks?.[monthKey];
-  if (check && check.confirmed) return;
-  // Don't pester - only show once per session per user
-  const sessKey = `prompted-${state.currentUser}-${monthKey}`;
-  if (sessionStorage.getItem(sessKey)) return;
-  sessionStorage.setItem(sessKey, '1');
-  
-  setTimeout(() => {
-    if (confirm(`Validar antigüedad de ${MONTHS[prev.getMonth()]} ${prev.getFullYear()}?\n\nMarca los días en los que no estuviste de alta.`)) {
-      openMonthlyCheck(monthKey);
-    }
-  }, 1000);
 }
 
 // ==========================================================================
@@ -3000,7 +3037,7 @@ function openSettings() {
       <div class="settings-row">
         <div>
           <div class="settings-row-title">⏰ Hora aviso del turno</div>
-          <div class="settings-row-desc">Recordatorio del día siguiente</div>
+          <div class="settings-row-desc">Solo salta con la app abierta</div>
         </div>
         <input type="time" id="notifTimeInput" value="${notifTime}" style="background:var(--panel);border:1px solid var(--border);border-radius:6px;padding:6px;color:var(--text);font-family:inherit;" onchange="setNotifTime(this.value)">
       </div>
@@ -3294,7 +3331,10 @@ function exportStatsPDF() {
   doc.text(`Total días con turno: ${totalDays}`, 14, 42);
   doc.text(`Total horas: ${totalHours.toFixed(1)}`, 14, 49);
   
-  let y = 60;
+  const hol = statsHolidays(user);
+  doc.text(`Festivos trabajados: ${hol.days} (${hol.hours.toFixed(1)}h)`, 14, 56);
+  
+  let y = 67;
   doc.setFontSize(12);
   doc.text('Desglose por turno:', 14, y); y += 8;
   doc.setFontSize(10);
@@ -3325,7 +3365,7 @@ function exportStatsExcel() {
     }
     const shiftLabels = shifts.map(ds => {
       const sh = user.shifts.find(s => s.id === ds.shiftId);
-      return sh ? `${sh.code} (${ds.hours}h)` : '';
+      return sh ? `${sh.code} (${ds.hours}h${ds.holiday ? ', festivo' : ''})` : '';
     }).filter(Boolean).join(' + ');
     const totalH = shifts.reduce((sum, ds) => sum + (ds.hours || 0), 0);
     rows.push([
@@ -3363,6 +3403,9 @@ function exportStatsExcel() {
     const c = counts[s.id];
     if (c) sumRows.push([s.code, s.name, c.days, c.hours]);
   });
+  
+  const hol = statsHolidays(user);
+  sumRows.push([], ['F', 'Festivos trabajados', hol.days, hol.hours]);
   
   const ws2 = XLSX.utils.aoa_to_sheet(sumRows);
   XLSX.utils.book_append_sheet(wb, ws2, 'Resumen');
@@ -3404,6 +3447,44 @@ async function requestNotificationPermission() {
 
 let notificationTimers = [];
 
+// En Android los avisos solo se pueden mostrar a través del service worker
+async function showNotice(title, body, tag) {
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    await reg.showNotification(title, { body, tag, icon: 'icons/icon-192.png' });
+  } catch (e) { console.warn('No se pudo mostrar el aviso', e); }
+}
+
+// Texto con los turnos de un día: "M · Mañana (8h) + T · Tarde (8h)"
+function describeDayShifts(user, key) {
+  return getDayShifts(user.days[key]).map(ds => {
+    const sh = user.shifts.find(s => s.id === ds.shiftId);
+    return sh ? `${sh.code} · ${sh.name}${ds.hours ? ` (${ds.hours}h)` : ''}${ds.holiday ? ' · festivo' : ''}` : '';
+  }).filter(Boolean).join(' + ');
+}
+
+// Enlace que abre Google Calendar con los datos ya rellenos
+function googleCalendarUrl({ title, date, time, description }) {
+  const p2 = n => String(n).padStart(2, '0');
+  const [y, m, d] = date.split('-').map(Number);
+  let dates;
+  if (time) {
+    const [hh, mm] = time.split(':').map(Number);
+    const f = x => `${x.getFullYear()}${p2(x.getMonth() + 1)}${p2(x.getDate())}T${p2(x.getHours())}${p2(x.getMinutes())}00`;
+    dates = f(new Date(y, m - 1, d, hh, mm)) + '/' + f(new Date(y, m - 1, d, hh + 1, mm));
+  } else {
+    const f = x => `${x.getFullYear()}${p2(x.getMonth() + 1)}${p2(x.getDate())}`;
+    dates = f(new Date(y, m - 1, d)) + '/' + f(new Date(y, m - 1, d + 1));
+  }
+  const q = new URLSearchParams({ action: 'TEMPLATE', text: title, dates, ctz: 'Europe/Madrid' });
+  if (description) q.set('details', description);
+  return 'https://calendar.google.com/calendar/render?' + q;
+}
+
+function googleCalendarButton(item) {
+  return `<a class="btn btn-secondary btn-sm btn-block mt-8" style="text-decoration:none;" href="${escapeHtml(googleCalendarUrl(item))}" target="_blank" rel="noopener" onclick="event.stopPropagation()">📅 Añadir a Google Calendar</a>`;
+}
+
 function scheduleNotifications() {
   // Clear existing
   notificationTimers.forEach(t => clearTimeout(t));
@@ -3429,14 +3510,9 @@ function scheduleNotifications() {
     const delay = d.getTime() - now;
     if (delay > 0 && delay < 2147483647) {
       const t = setTimeout(() => {
-        const user = state.users[state.currentUser];
-        const dayData = user.days[key];
-        if (dayData?.shiftId) {
-          const shift = user.shifts.find(s => s.id === dayData.shiftId);
-          if (shift) {
-            new Notification('Turno mañana', { body: `${shift.code} - ${shift.name} (${dayData.hours}h)`, tag: `shift-${key}` });
-          }
-        }
+        const uid = localStorage.getItem(STORAGE_KEY_LAST_USER);
+        const text = describeDayShifts(state.users[uid] || state.users.user1, key);
+        if (text) showNotice('Turno mañana', text, `shift-${key}`);
       }, delay);
       notificationTimers.push(t);
     }
@@ -3451,7 +3527,7 @@ function scheduleNotifications() {
     const delay = notifyAt - now;
     if (delay > 0 && delay < 2147483647) {
       const t = setTimeout(() => {
-        new Notification(ev.title, { body: `${ev.date}${ev.time ? ' a las ' + ev.time : ''}${ev.description ? '\n' + ev.description : ''}`, tag: `event-${ev.id}` });
+        showNotice(ev.title, `${ev.date}${ev.time ? ' a las ' + ev.time : ''}${ev.description ? '\n' + ev.description : ''}`, `event-${ev.id}`);
       }, delay);
       notificationTimers.push(t);
     }
