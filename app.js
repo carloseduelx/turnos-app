@@ -38,7 +38,7 @@ const PIN_LOCK_MINUTES = 5;
 const PIN_SESSION_MINUTES = 60 * 12; // re-pedir PIN tras 12h de inactividad
 
 // Versión de la app (sirve para comprobar que ambos móviles están actualizados)
-const APP_VERSION = 'v23';
+const APP_VERSION = 'v24';
 
 // Nombre de la carpeta de datos. NO es un secreto: la protección es la cuenta (Firebase Authentication)
 const DB_SECRET = '69bb413f8347c76ad8613fb53f8778a7df477b726fca2f11';
@@ -2164,6 +2164,7 @@ function renderPayrolls() {
       <div class="stat-card-title">Total año ${currentYear}</div>
       ${payrollAmountsHtml(yearItems)}
       <button class="btn btn-secondary btn-sm btn-block mt-12" onclick="openPayrollChart()">📈 Comparativa mensual</button>
+      ${all.some(p => p.irpf == null) ? '<button class="btn btn-secondary btn-sm btn-block mt-8" onclick="openIrpfFill()">🧾 Completar IRPF con los PDF</button>' : ''}
     </div>
   `;
   
@@ -2283,34 +2284,107 @@ function openPayrollEditor(payrollId) {
   ]);
 }
 
+// Lee un PDF de nómina en el propio móvil (no se sube a ningún sitio)
+async function readPayrollPdf(file) {
+  const buf = await file.arrayBuffer();
+  pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+  const pdf = await pdfjsLib.getDocument({ data: buf, isEvalSupported: false }).promise;
+  
+  // Collect text items with position info for better extraction
+  let allItems = [];
+  let fullText = '';
+  for (let i = 1; i <= pdf.numPages; i++) {
+    const page = await pdf.getPage(i);
+    const tc = await page.getTextContent();
+    tc.items.forEach(it => {
+      if (it.str.trim()) {
+        allItems.push({ text: it.str.trim(), x: it.transform[4], y: it.transform[5], page: i });
+      }
+    });
+    fullText += tc.items.map(it => it.str).join(' ') + ' ';
+  }
+  
+  const result = extractPayrollNumbers(fullText, allItems);
+  return { result, fullText };
+}
+
+// ---- Completar el IRPF de las nóminas guardadas, eligiendo todos sus PDF de una vez ----
+function openIrpfFill() {
+  const uid = state.currentUser;
+  const missing = Object.values(state.users[uid].payrolls || {}).filter(p => p.irpf == null).length;
+  openModal('Completar IRPF', `
+    <p style="margin-top:0;">Elige a la vez los PDF de las nóminas de <strong>${escapeHtml(state.users[uid].name)}</strong>. La app busca a cuál corresponde cada uno y rellena su IRPF.</p>
+    <p class="muted" style="font-size:12px;">${missing === 1 ? 'Falta en 1 nómina' : `Falta en ${missing} nóminas`}. Verás el resultado antes de guardar. Los PDF no se guardan.</p>
+    <input type="file" class="input-field" id="irpfFiles" accept="application/pdf" multiple onchange="previewIrpfFill('${uid}', this.files)">
+    <div id="irpfPreview" aria-live="polite" style="margin-top:12px;"></div>
+  `, [{ text: 'Cancelar', class: 'btn-secondary', onClick: closeModal }]);
+}
+
+async function previewIrpfFill(uid, files) {
+  const list = Array.from(files || []);
+  const box = document.getElementById('irpfPreview');
+  if (!list.length || !box) return;
+  const input = document.getElementById('irpfFiles');
+  input.disabled = true;
+  const same = (a, b) => Math.abs((parseFloat(a) || 0) - (parseFloat(b) || 0)) < 0.02;
+  const used = new Set();
+  const changes = [], rows = [];
+  let n = 0;
+  for (const file of list) {
+    box.textContent = `Leyendo ${++n} de ${list.length}...`;
+    let r = null;
+    try { r = (await readPayrollPdf(file)).result; } catch (e) { console.warn('PDF no leído', file.name, e); }
+    if (!box.isConnected) return; // se ha cerrado la ventana
+    const when = r && r.detectedMonth != null ? `${MONTHS[r.detectedMonth]} ${r.detectedYear}` : file.name;
+    if (!r || r.detectedMonth == null || r.gross == null || r.net == null) { rows.push([false, when, 'No se ha podido leer']); continue; }
+    if (r.irpf == null) { rows.push([false, when, 'No aparece el IRPF en el PDF']); continue; }
+    // La nómina guardada debe ser del mismo mes y tener el mismo bruto y neto
+    const matches = Object.values(state.users[uid].payrolls || {}).filter(p =>
+      p.year === r.detectedYear && p.month === r.detectedMonth && same(p.gross, r.gross) && same(p.net, r.net));
+    const p = matches.find(x => !used.has(x.id) && x.irpf == null) || matches.find(x => !used.has(x.id));
+    if (!p) { rows.push([false, when, matches.length ? 'PDF repetido' : 'No hay una nómina guardada con esos importes']); continue; }
+    used.add(p.id);
+    if (p.irpf != null && same(p.irpf, r.irpf) && same(p.withheld, r.withheld)) { rows.push([true, when, 'Ya estaba completa']); continue; }
+    changes.push({ id: p.id, irpf: r.irpf, withheld: r.withheld });
+    rows.push([true, when + (p.label ? ' · ' + p.label : ''), `IRPF ${formatMoney(r.irpf)}${r.gross > 0 ? ' · ' + formatPct(r.irpf / r.gross * 100) : ''}`]);
+  }
+  input.disabled = false;
+  box.innerHTML = rows.map(([ok, title, text]) => `
+    <div style="padding:8px 0;border-bottom:1px solid var(--border);">
+      <div style="font-size:14px;font-weight:600;overflow-wrap:anywhere;">${ok ? '✅' : '⚠️'} ${escapeHtml(title)}</div>
+      <div class="muted" style="font-size:12px;">${escapeHtml(text)}</div>
+    </div>`).join('');
+  if (changes.length) {
+    const btn = document.createElement('button');
+    btn.className = 'btn btn-block mt-12';
+    btn.id = 'irpfSaveBtn';
+    btn.textContent = changes.length === 1 ? 'Guardar 1 nómina' : `Guardar ${changes.length} nóminas`;
+    btn.onclick = () => {
+      if (!initialDataLoaded) { toast('Sin conexión: no se pueden guardar cambios', 'error'); return; }
+      const payrolls = state.users[uid].payrolls;
+      let saved = 0;
+      changes.forEach(c => {
+        if (!payrolls[c.id]) return;
+        payrolls[c.id] = { ...payrolls[c.id], irpf: c.irpf, withheld: c.withheld ?? payrolls[c.id].withheld, updatedAt: Date.now() };
+        saved++;
+      });
+      saveUser(uid);
+      closeModal();
+      renderPayrolls();
+      toast(saved === 1 ? 'IRPF completado en 1 nómina' : `IRPF completado en ${saved} nóminas`, 'success');
+    };
+    box.appendChild(btn);
+  }
+}
+
 async function tryReadPdfAmounts() {
   const fileInput = document.getElementById('payFile');
   if (!fileInput.files.length) { toast('Selecciona un PDF primero', 'error'); return; }
   toast('Leyendo PDF...', 'info');
   try {
     const file = fileInput.files[0];
-    const buf = await file.arrayBuffer();
-    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-    const pdf = await pdfjsLib.getDocument({ data: buf, isEvalSupported: false }).promise;
-    
-    // Collect text items with position info for better extraction
-    let allItems = [];
-    let fullText = '';
-    for (let i = 1; i <= pdf.numPages; i++) {
-      const page = await pdf.getPage(i);
-      const tc = await page.getTextContent();
-      tc.items.forEach(it => {
-        if (it.str.trim()) {
-          allItems.push({ text: it.str.trim(), x: it.transform[4], y: it.transform[5], page: i });
-        }
-      });
-      fullText += tc.items.map(it => it.str).join(' ') + ' ';
-    }
-    
-    // Save text for diagnostic mode
-    window._lastPdfText = fullText;
-    
-    const result = extractPayrollNumbers(fullText, allItems);
+    const { result, fullText } = await readPayrollPdf(file);
+    window._lastPdfText = fullText; // para "Ver números detectados"
     
     if (result.gross != null) document.getElementById('payGross').value = result.gross.toFixed(2);
     if (result.net != null) document.getElementById('payNet').value = result.net.toFixed(2);
